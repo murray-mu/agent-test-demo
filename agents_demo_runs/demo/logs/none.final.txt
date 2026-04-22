@@ -1,0 +1,23 @@
+Refactor completed in the parser/report path with behavior preserved.
+
+**What I changed**
+1. In [src/parser.rs](/Users/admin/project/agents_demo_none/src/parser.rs):
+- Removed unnecessary `String` allocations in parsing (`trim()` + parse directly on `&str`).
+- Replaced dynamic field handling with fixed-shape parsing:
+  - `split_into_fields` now returns `[&str; 4]` instead of `Vec<&str>`.
+- Simplified side parsing with `eq_ignore_ascii_case` (no uppercase allocation).
+- Consolidated number parsing into one generic helper:
+  - `parse_non_negative_number<T>(...)` used by qty and price.
+- Removed `input_symbol_slice` and returned the parsed symbol slice directly.
+- Added `Side::as_lowercase_str()` to centralize side-to-text formatting.
+- Added `Display` for `ParseError` so error messages are defined in one place.
+
+2. In [src/report.rs](/Users/admin/project/agents_demo_none/src/report.rs):
+- Reused `Side::as_lowercase_str()` instead of local side mapping.
+- Removed duplicated `describe_error(...)` logic and used `ParseError`’s `Display`.
+
+**Validation**
+- Ran `cargo test` successfully: 8 passed, 0 failed.
+
+**Note**
+- The repo has unrelated pre-existing deletions (`AGENTS*.md`, `README.md`, `RESULTS.md`) that I did not modify.

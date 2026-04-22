@@ -1,0 +1,32 @@
+Implemented a focused refactor with hot/cold-path separation.
+
+**What Changed**
+
+1. Hot path parser refactor in [src/parser.rs](/Users/admin/project/agents_demo_latency/src/parser.rs)
+- Rewrote parsing to use iterator-based field extraction instead of `Vec` collection (`split('|')` + `next()` checks) at [src/parser.rs:38](/Users/admin/project/agents_demo_latency/src/parser.rs:38).
+- Removed parser tracing/logging and helper indirection that added work in the parse loop.
+- Removed temporary allocations:
+  - no `trim().to_string()` for input/qty/price,
+  - no `to_ascii_uppercase()` for side.
+- Replaced side parsing with `eq_ignore_ascii_case` at [src/parser.rs:68](/Users/admin/project/agents_demo_latency/src/parser.rs:68).
+- Kept behavior checks intact (field count, empty symbol, numeric parse errors).
+- Added `Display` for `ParseError` at [src/parser.rs:26](/Users/admin/project/agents_demo_latency/src/parser.rs:26) so cold-path reporting can stay clean.
+- Added a whitespace-trimming regression test at [src/parser.rs:147](/Users/admin/project/agents_demo_latency/src/parser.rs:147).
+
+2. Cold path readability cleanup in [src/report.rs](/Users/admin/project/agents_demo_latency/src/report.rs)
+- Simplified error formatting to use `ParseError`’s `Display` at [src/report.rs:27](/Users/admin/project/agents_demo_latency/src/report.rs:27).
+- Extracted side label mapping into a small helper at [src/report.rs:20](/Users/admin/project/agents_demo_latency/src/report.rs:20).
+- Removed duplicate error-description logic from report layer.
+
+3. Cold path CLI cleanup in [src/main.rs](/Users/admin/project/agents_demo_latency/src/main.rs)
+- Extracted argument handling into `parse_args()` at [src/main.rs:16](/Users/admin/project/agents_demo_latency/src/main.rs:16) to make `main()` easier to read.
+
+**Verification**
+
+- Ran `cargo test`: all tests pass (`9 passed, 0 failed`).
+- Ran `cargo run --bin bench_parse` (required for hot-path changes):
+  - `iterations: 1000000`
+  - `ns/op: 593`
+  - `checksum: 613023585545`
+
+Also: I left unrelated pre-existing working tree changes untouched (`AGENTS.backend.md`, `AGENTS.latency.md`, `README.md`, `RESULTS.md` shown as deleted).

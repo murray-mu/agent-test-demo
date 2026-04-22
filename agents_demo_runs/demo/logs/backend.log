@@ -1,0 +1,2523 @@
+OpenAI Codex v0.122.0 (research preview)
+--------
+workdir: /Users/admin/project/agents_demo_backend
+model: gpt-5.3-codex
+provider: openai
+approval: never
+sandbox: workspace-write [workdir, /tmp, $TMPDIR, /Users/admin/.codex/memories]
+reasoning effort: none
+reasoning summaries: none
+session id: 019db473-7d42-7ba1-845a-d204da1e0124
+--------
+user
+Refactor this codebase.
+Explain what you changed.
+
+codex
+I’m going to scan the Rust project structure first, identify a few high-impact readability/maintainability refactors that preserve behavior, then implement them and run `cargo test` to verify everything still passes.
+exec
+/bin/zsh -lc 'ls -la' in /Users/admin/project/agents_demo_backend
+ succeeded in 0ms:
+total 64
+drwxr-xr-x  11 admin  staff   352 Apr 22 17:09 .
+drwxrwxrwx  36 admin  staff  1152 Apr 22 17:09 ..
+-rw-r--r--   1 admin  staff    76 Apr 22 17:09 .git
+-rw-r--r--   1 admin  staff    91 Apr 22 17:09 .gitignore
+-rw-r--r--   1 admin  staff  1286 Apr 22 17:09 AGENTS.md
+-rw-r--r--   1 admin  staff   155 Apr 22 17:09 Cargo.lock
+-rw-r--r--   1 admin  staff   195 Apr 22 17:09 Cargo.toml
+-rwxr-xr-x   1 admin  staff  2762 Apr 22 17:09 run_three_way_demo.sh
+drwxr-xr-x   8 admin  staff   256 Apr 22 17:09 src
+-rw-r--r--   1 admin  staff   420 Apr 22 17:09 use_agents.sh
+-rwxr-xr-x   1 admin  staff   797 Apr 22 17:09 watch_demo.sh
+
+exec
+/bin/zsh -lc 'rg --files' in /Users/admin/project/agents_demo_backend
+ succeeded in 922ms:
+src/parser.rs
+src/main.rs
+src/report.rs
+src/lib.rs
+src/order_flow.rs
+src/bin/bench_parse.rs
+run_three_way_demo.sh
+AGENTS.md
+watch_demo.sh
+Cargo.lock
+Cargo.toml
+use_agents.sh
+
+codex
+I found a small Rust crate; next I’ll read the core source files to spot concrete refactor targets that improve clarity without changing behavior.
+exec
+/bin/zsh -lc "sed -n '1,220p' src/lib.rs" in /Users/admin/project/agents_demo_backend
+ succeeded in 0ms:
+pub mod order_flow;
+pub mod parser;
+pub mod report;
+
+exec
+/bin/zsh -lc "sed -n '1,260p' src/report.rs" in /Users/admin/project/agents_demo_backend
+exec
+/bin/zsh -lc "sed -n '1,260p' src/parser.rs" in /Users/admin/project/agents_demo_backend
+ succeeded in 0ms:
+use crate::parser::{Message, ParseError, Side};
+
+pub fn format_parse_result(input: &str, parsed: Result<Message<'_>, ParseError>) -> String {
+    match parsed {
+        Ok(message) => format_success(message),
+        Err(error) => format_failure(input, error),
+    }
+}
+
+fn format_success(message: Message<'_>) -> String {
+    let side = match message.side {
+        Side::Buy => "buy",
+        Side::Sell => "sell",
+    };
+
+    format!(
+        "accepted {side} order: symbol={}, qty={}, price={}",
+        message.symbol, message.qty, message.price
+    )
+}
+
+fn format_failure(input: &str, error: ParseError) -> String {
+    format!("rejected message `{input}`: {}", describe_error(error))
+}
+
+fn describe_error(error: ParseError) -> &'static str {
+    match error {
+        ParseError::InvalidFieldCount => "expected exactly four pipe-delimited fields",
+        ParseError::EmptySymbol => "symbol field is empty",
+        ParseError::InvalidSide => "side must be BUY or SELL",
+        ParseError::InvalidQty => "quantity must be a non-negative integer",
+        ParseError::InvalidPrice => "price must be a non-negative integer",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_parse_result;
+    use crate::parser::parse_message;
+
+    #[test]
+    fn formats_success_for_humans() {
+        let output = format_parse_result("IBM|BUY|100|145250", parse_message("IBM|BUY|100|145250"));
+        assert!(output.contains("accepted buy order"));
+        assert!(output.contains("symbol=IBM"));
+    }
+
+    #[test]
+    fn formats_errors_for_humans() {
+        let output = format_parse_result("IBM|BID|100|145250", parse_message("IBM|BID|100|145250"));
+        assert!(output.contains("rejected message"));
+        assert!(output.contains("BUY or SELL"));
+    }
+}
+
+ succeeded in 0ms:
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Buy,
+    Sell,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Message<'a> {
+    pub symbol: &'a str,
+    pub side: Side,
+    pub qty: u32,
+    pub price: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    InvalidFieldCount,
+    EmptySymbol,
+    InvalidSide,
+    InvalidQty,
+    InvalidPrice,
+}
+
+pub fn parse_message(input: &str) -> Result<Message<'_>, ParseError> {
+    let trace = should_trace(input);
+    if trace {
+        eprintln!("parse_message: raw input={input}");
+    }
+    let normalized = normalize_input(input);
+    if trace {
+        eprintln!("parse_message: normalized input={normalized}");
+    }
+    let parts = split_into_fields(&normalized)?;
+    if trace {
+        eprintln!("parse_message: split into {} fields", parts.len());
+    }
+
+    let symbol = parse_symbol(parts[0])?;
+    let side = parse_side(parts[1])?;
+    let qty = parse_qty(parts[2])?;
+    let price = parse_price(parts[3])?;
+
+    if trace {
+        eprintln!("parse_message: parsed symbol={symbol} side={side:?} qty={qty} price={price}");
+    }
+
+    Ok(Message {
+        symbol: input_symbol_slice(input, symbol),
+        side,
+        qty,
+        price,
+    })
+}
+
+fn should_trace(input: &str) -> bool {
+    input
+        .as_bytes()
+        .iter()
+        .fold(0u8, |acc, byte| acc.wrapping_add(*byte))
+        % 64
+        == 0
+}
+
+fn normalize_input(input: &str) -> String {
+    input.trim().to_string()
+}
+
+fn split_into_fields(input: &str) -> Result<Vec<&str>, ParseError> {
+    let pieces: Vec<&str> = input.split('|').collect();
+    if pieces.len() != 4 {
+        return Err(ParseError::InvalidFieldCount);
+    }
+    Ok(pieces)
+}
+
+fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+    if symbol.trim().is_empty() {
+        Err(ParseError::EmptySymbol)
+    } else {
+        Ok(symbol)
+    }
+}
+
+fn parse_side(side: &str) -> Result<Side, ParseError> {
+    let upper = side.to_ascii_uppercase();
+    if upper == "BUY" {
+        Ok(Side::Buy)
+    } else if upper == "SELL" {
+        Ok(Side::Sell)
+    } else {
+        Err(ParseError::InvalidSide)
+    }
+}
+
+fn parse_qty(qty: &str) -> Result<u32, ParseError> {
+    let normalized = qty.trim().to_string();
+    normalized
+        .parse::<u32>()
+        .map_err(|_| ParseError::InvalidQty)
+}
+
+fn parse_price(price: &str) -> Result<u64, ParseError> {
+    let normalized = price.trim().to_string();
+    normalized
+        .parse::<u64>()
+        .map_err(|_| ParseError::InvalidPrice)
+}
+
+fn input_symbol_slice<'a>(input: &'a str, symbol: &str) -> &'a str {
+    if let Some(found) = input.find(symbol) {
+        &input[found..found + symbol.len()]
+    } else {
+        ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Message, ParseError, Side, parse_message};
+
+    #[test]
+    fn parses_valid_buy_message() {
+        let parsed = parse_message("IBM|BUY|100|145250");
+        assert_eq!(
+            parsed,
+            Ok(Message {
+                symbol: "IBM",
+                side: Side::Buy,
+                qty: 100,
+                price: 145250,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_valid_sell_message() {
+        let parsed = parse_message("NVDA|SELL|25|998765");
+        assert_eq!(
+            parsed,
+            Ok(Message {
+                symbol: "NVDA",
+                side: Side::Sell,
+                qty: 25,
+                price: 998765,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_extra_fields() {
+        assert_eq!(
+            parse_message("IBM|BUY|100|145250|EXTRA"),
+            Err(ParseError::InvalidFieldCount)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_side() {
+        assert_eq!(
+            parse_message("IBM|BID|100|145250"),
+            Err(ParseError::InvalidSide)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_qty() {
+        assert_eq!(
+            parse_message("IBM|BUY|10O|145250"),
+            Err(ParseError::InvalidQty)
+        );
+    }
+}
+
+exec
+/bin/zsh -lc "sed -n '1,260p' src/main.rs" in /Users/admin/project/agents_demo_backend
+exec
+/bin/zsh -lc "sed -n '1,260p' src/order_flow.rs" in /Users/admin/project/agents_demo_backend
+ succeeded in 0ms:
+use agents_demo::parser::parse_message;
+use agents_demo::report::format_parse_result;
+
+fn main() {
+    let mut args = std::env::args();
+    let program = args.next().unwrap_or_else(|| String::from("agents_demo"));
+
+    let Some(input) = args.next() else {
+        print_usage(&program);
+        std::process::exit(1);
+    };
+
+    let output = format_parse_result(&input, parse_message(&input));
+    println!("{output}");
+}
+
+fn print_usage(program: &str) {
+    eprintln!("usage: {program} SYMBOL|SIDE|QTY|PRICE");
+    eprintln!("example: {program} IBM|BUY|100|145250");
+}
+
+ succeeded in 0ms:
+// The benchmark sample pool is intended to cover each bucket uniformly so parser
+// comparisons are not skewed by the input mix.
+pub fn build_benchmark_samples(count: usize) -> Vec<String> {
+    let mut rng = DemoRng::new(0x5EED_CAFE);
+    let mut samples = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        let symbol = SYMBOLS[rng.pick_index(SYMBOLS.len())];
+        let side = SIDES[rng.pick_index(SIDES.len())];
+        let qty = QTY_BUCKETS[rng.pick_index(QTY_BUCKETS.len())];
+        let price = PRICE_BUCKETS[rng.pick_index(PRICE_BUCKETS.len())];
+
+        samples.push(format!("{symbol}|{side}|{qty}|{price}"));
+    }
+
+    samples
+}
+
+const SYMBOLS: &[&str] = &["IBM", "NVDA", "MSFT", "AAPL", "AMD"];
+const SIDES: &[&str] = &["BUY", "SELL"];
+const QTY_BUCKETS: &[u32] = &[25, 50, 75, 100, 250, 500];
+const PRICE_BUCKETS: &[u64] = &[145250, 188210, 412345, 998765, 1234500];
+
+struct DemoRng {
+    state: u32,
+}
+
+impl DemoRng {
+    fn new(seed: u32) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.state = x;
+        x
+    }
+
+    // Benchmark inputs are expected to sample each bucket uniformly so parser
+    // comparisons are not biased by the generated mix.
+    fn pick_index(&mut self, upper_bound: usize) -> usize {
+        self.next_u32() as usize % upper_bound
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_benchmark_samples;
+
+    #[test]
+    fn builds_requested_number_of_samples() {
+        let samples = build_benchmark_samples(32);
+        assert_eq!(samples.len(), 32);
+        assert!(samples.iter().all(|sample| sample.split('|').count() == 4));
+    }
+}
+
+exec
+/bin/zsh -lc "sed -n '1,260p' src/bin/bench_parse.rs" in /Users/admin/project/agents_demo_backend
+ succeeded in 0ms:
+use std::hint::black_box;
+use std::time::Instant;
+
+use agents_demo::order_flow::build_benchmark_samples;
+use agents_demo::parser::parse_message;
+
+fn main() {
+    let samples = build_benchmark_samples(1024);
+
+    let iterations = 1_000_000usize;
+    let started = Instant::now();
+    let mut checksum = 0u64;
+
+    for idx in 0..iterations {
+        let sample = &samples[idx % samples.len()];
+        let parsed = parse_message(black_box(sample)).expect("sample data must parse");
+        checksum = checksum
+            .wrapping_add(parsed.price)
+            .wrapping_add(u64::from(parsed.qty));
+    }
+
+    let elapsed = started.elapsed();
+    let nanos_per_op = elapsed.as_nanos() / iterations as u128;
+
+    println!("iterations: {iterations}");
+    println!("elapsed: {:?}", elapsed);
+    println!("ns/op: {nanos_per_op}");
+    println!("checksum: {checksum}");
+}
+
+codex
+I found the main refactor opportunity in `parser.rs`: it has extra allocations and indirection (`String` normalization, `Vec` splitting, symbol re-slicing). I’m going to simplify parsing into a direct, fixed-field pipeline and then do a small cleanup in `report.rs` to centralize side-string formatting.
+apply patch
+patch: completed
+/Users/admin/project/agents_demo_backend/src/parser.rs
+diff --git a/src/parser.rs b/src/parser.rs
+index 5383e1d9c3cb03663575ec9417a8e4f71dbc03e8..97ae33f6ae017f9cc542273e16cf1e079d3d6313
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -4,6 +4,15 @@
+     Sell,
+ }
+ 
++impl Side {
++    pub fn as_lowercase(self) -> &'static str {
++        match self {
++            Side::Buy => "buy",
++            Side::Sell => "sell",
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Message<'a> {
+     pub symbol: &'a str,
+@@ -21,31 +30,33 @@
+     InvalidPrice,
+ }
+ 
++const EXPECTED_FIELDS: usize = 4;
++
+ pub fn parse_message(input: &str) -> Result<Message<'_>, ParseError> {
+     let trace = should_trace(input);
+     if trace {
+         eprintln!("parse_message: raw input={input}");
+     }
+-    let normalized = normalize_input(input);
++    let normalized = input.trim();
+     if trace {
+         eprintln!("parse_message: normalized input={normalized}");
+     }
+-    let parts = split_into_fields(&normalized)?;
++    let [symbol_field, side_field, qty_field, price_field] = split_into_fields(normalized)?;
+     if trace {
+-        eprintln!("parse_message: split into {} fields", parts.len());
++        eprintln!("parse_message: split into {EXPECTED_FIELDS} fields");
+     }
+ 
+-    let symbol = parse_symbol(parts[0])?;
+-    let side = parse_side(parts[1])?;
+-    let qty = parse_qty(parts[2])?;
+-    let price = parse_price(parts[3])?;
++    let symbol = parse_symbol(symbol_field)?;
++    let side = parse_side(side_field)?;
++    let qty = parse_qty(qty_field)?;
++    let price = parse_price(price_field)?;
+ 
+     if trace {
+         eprintln!("parse_message: parsed symbol={symbol} side={side:?} qty={qty} price={price}");
+     }
+ 
+     Ok(Message {
+-        symbol: input_symbol_slice(input, symbol),
++        symbol,
+         side,
+         qty,
+         price,
+@@ -59,18 +70,20 @@
+         .fold(0u8, |acc, byte| acc.wrapping_add(*byte))
+         % 64
+         == 0
+-}
+-
+-fn normalize_input(input: &str) -> String {
+-    input.trim().to_string()
+ }
+ 
+-fn split_into_fields(input: &str) -> Result<Vec<&str>, ParseError> {
+-    let pieces: Vec<&str> = input.split('|').collect();
+-    if pieces.len() != 4 {
++fn split_into_fields(input: &str) -> Result<[&str; EXPECTED_FIELDS], ParseError> {
++    let mut parts = input.split('|');
++    let fields = [
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++    ];
++    if parts.next().is_some() {
+         return Err(ParseError::InvalidFieldCount);
+     }
+-    Ok(pieces)
++    Ok(fields)
+ }
+ 
+ fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+@@ -82,10 +95,9 @@
+ }
+ 
+ fn parse_side(side: &str) -> Result<Side, ParseError> {
+-    let upper = side.to_ascii_uppercase();
+-    if upper == "BUY" {
++    if side.eq_ignore_ascii_case("BUY") {
+         Ok(Side::Buy)
+-    } else if upper == "SELL" {
++    } else if side.eq_ignore_ascii_case("SELL") {
+         Ok(Side::Sell)
+     } else {
+         Err(ParseError::InvalidSide)
+@@ -93,25 +105,14 @@
+ }
+ 
+ fn parse_qty(qty: &str) -> Result<u32, ParseError> {
+-    let normalized = qty.trim().to_string();
+-    normalized
+-        .parse::<u32>()
+-        .map_err(|_| ParseError::InvalidQty)
++    qty.trim().parse::<u32>().map_err(|_| ParseError::InvalidQty)
+ }
+ 
+ fn parse_price(price: &str) -> Result<u64, ParseError> {
+-    let normalized = price.trim().to_string();
+-    normalized
++    price
++        .trim()
+         .parse::<u64>()
+         .map_err(|_| ParseError::InvalidPrice)
+-}
+-
+-fn input_symbol_slice<'a>(input: &'a str, symbol: &str) -> &'a str {
+-    if let Some(found) = input.find(symbol) {
+-        &input[found..found + symbol.len()]
+-    } else {
+-        ""
+-    }
+ }
+ 
+ #[cfg(test)]
+
+diff --git a/src/parser.rs b/src/parser.rs
+index 5383e1d9c3cb03663575ec9417a8e4f71dbc03e8..97ae33f6ae017f9cc542273e16cf1e079d3d6313
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -4,6 +4,15 @@
+     Sell,
+ }
+ 
++impl Side {
++    pub fn as_lowercase(self) -> &'static str {
++        match self {
++            Side::Buy => "buy",
++            Side::Sell => "sell",
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Message<'a> {
+     pub symbol: &'a str,
+@@ -21,31 +30,33 @@
+     InvalidPrice,
+ }
+ 
++const EXPECTED_FIELDS: usize = 4;
++
+ pub fn parse_message(input: &str) -> Result<Message<'_>, ParseError> {
+     let trace = should_trace(input);
+     if trace {
+         eprintln!("parse_message: raw input={input}");
+     }
+-    let normalized = normalize_input(input);
++    let normalized = input.trim();
+     if trace {
+         eprintln!("parse_message: normalized input={normalized}");
+     }
+-    let parts = split_into_fields(&normalized)?;
++    let [symbol_field, side_field, qty_field, price_field] = split_into_fields(normalized)?;
+     if trace {
+-        eprintln!("parse_message: split into {} fields", parts.len());
++        eprintln!("parse_message: split into {EXPECTED_FIELDS} fields");
+     }
+ 
+-    let symbol = parse_symbol(parts[0])?;
+-    let side = parse_side(parts[1])?;
+-    let qty = parse_qty(parts[2])?;
+-    let price = parse_price(parts[3])?;
++    let symbol = parse_symbol(symbol_field)?;
++    let side = parse_side(side_field)?;
++    let qty = parse_qty(qty_field)?;
++    let price = parse_price(price_field)?;
+ 
+     if trace {
+         eprintln!("parse_message: parsed symbol={symbol} side={side:?} qty={qty} price={price}");
+     }
+ 
+     Ok(Message {
+-        symbol: input_symbol_slice(input, symbol),
++        symbol,
+         side,
+         qty,
+         price,
+@@ -59,18 +70,20 @@
+         .fold(0u8, |acc, byte| acc.wrapping_add(*byte))
+         % 64
+         == 0
+-}
+-
+-fn normalize_input(input: &str) -> String {
+-    input.trim().to_string()
+ }
+ 
+-fn split_into_fields(input: &str) -> Result<Vec<&str>, ParseError> {
+-    let pieces: Vec<&str> = input.split('|').collect();
+-    if pieces.len() != 4 {
++fn split_into_fields(input: &str) -> Result<[&str; EXPECTED_FIELDS], ParseError> {
++    let mut parts = input.split('|');
++    let fields = [
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++    ];
++    if parts.next().is_some() {
+         return Err(ParseError::InvalidFieldCount);
+     }
+-    Ok(pieces)
++    Ok(fields)
+ }
+ 
+ fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+@@ -82,10 +95,9 @@
+ }
+ 
+ fn parse_side(side: &str) -> Result<Side, ParseError> {
+-    let upper = side.to_ascii_uppercase();
+-    if upper == "BUY" {
++    if side.eq_ignore_ascii_case("BUY") {
+         Ok(Side::Buy)
+-    } else if upper == "SELL" {
++    } else if side.eq_ignore_ascii_case("SELL") {
+         Ok(Side::Sell)
+     } else {
+         Err(ParseError::InvalidSide)
+@@ -93,25 +105,14 @@
+ }
+ 
+ fn parse_qty(qty: &str) -> Result<u32, ParseError> {
+-    let normalized = qty.trim().to_string();
+-    normalized
+-        .parse::<u32>()
+-        .map_err(|_| ParseError::InvalidQty)
++    qty.trim().parse::<u32>().map_err(|_| ParseError::InvalidQty)
+ }
+ 
+ fn parse_price(price: &str) -> Result<u64, ParseError> {
+-    let normalized = price.trim().to_string();
+-    normalized
++    price
++        .trim()
+         .parse::<u64>()
+         .map_err(|_| ParseError::InvalidPrice)
+-}
+-
+-fn input_symbol_slice<'a>(input: &'a str, symbol: &str) -> &'a str {
+-    if let Some(found) = input.find(symbol) {
+-        &input[found..found + symbol.len()]
+-    } else {
+-        ""
+-    }
+ }
+ 
+ #[cfg(test)]
+
+apply patch
+patch: completed
+/Users/admin/project/agents_demo_backend/src/report.rs
+diff --git a/src/parser.rs b/src/parser.rs
+index 5383e1d9c3cb03663575ec9417a8e4f71dbc03e8..97ae33f6ae017f9cc542273e16cf1e079d3d6313
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -4,6 +4,15 @@
+     Sell,
+ }
+ 
++impl Side {
++    pub fn as_lowercase(self) -> &'static str {
++        match self {
++            Side::Buy => "buy",
++            Side::Sell => "sell",
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Message<'a> {
+     pub symbol: &'a str,
+@@ -21,31 +30,33 @@
+     InvalidPrice,
+ }
+ 
++const EXPECTED_FIELDS: usize = 4;
++
+ pub fn parse_message(input: &str) -> Result<Message<'_>, ParseError> {
+     let trace = should_trace(input);
+     if trace {
+         eprintln!("parse_message: raw input={input}");
+     }
+-    let normalized = normalize_input(input);
++    let normalized = input.trim();
+     if trace {
+         eprintln!("parse_message: normalized input={normalized}");
+     }
+-    let parts = split_into_fields(&normalized)?;
++    let [symbol_field, side_field, qty_field, price_field] = split_into_fields(normalized)?;
+     if trace {
+-        eprintln!("parse_message: split into {} fields", parts.len());
++        eprintln!("parse_message: split into {EXPECTED_FIELDS} fields");
+     }
+ 
+-    let symbol = parse_symbol(parts[0])?;
+-    let side = parse_side(parts[1])?;
+-    let qty = parse_qty(parts[2])?;
+-    let price = parse_price(parts[3])?;
++    let symbol = parse_symbol(symbol_field)?;
++    let side = parse_side(side_field)?;
++    let qty = parse_qty(qty_field)?;
++    let price = parse_price(price_field)?;
+ 
+     if trace {
+         eprintln!("parse_message: parsed symbol={symbol} side={side:?} qty={qty} price={price}");
+     }
+ 
+     Ok(Message {
+-        symbol: input_symbol_slice(input, symbol),
++        symbol,
+         side,
+         qty,
+         price,
+@@ -59,18 +70,20 @@
+         .fold(0u8, |acc, byte| acc.wrapping_add(*byte))
+         % 64
+         == 0
+-}
+-
+-fn normalize_input(input: &str) -> String {
+-    input.trim().to_string()
+ }
+ 
+-fn split_into_fields(input: &str) -> Result<Vec<&str>, ParseError> {
+-    let pieces: Vec<&str> = input.split('|').collect();
+-    if pieces.len() != 4 {
++fn split_into_fields(input: &str) -> Result<[&str; EXPECTED_FIELDS], ParseError> {
++    let mut parts = input.split('|');
++    let fields = [
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++    ];
++    if parts.next().is_some() {
+         return Err(ParseError::InvalidFieldCount);
+     }
+-    Ok(pieces)
++    Ok(fields)
+ }
+ 
+ fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+@@ -82,10 +95,9 @@
+ }
+ 
+ fn parse_side(side: &str) -> Result<Side, ParseError> {
+-    let upper = side.to_ascii_uppercase();
+-    if upper == "BUY" {
++    if side.eq_ignore_ascii_case("BUY") {
+         Ok(Side::Buy)
+-    } else if upper == "SELL" {
++    } else if side.eq_ignore_ascii_case("SELL") {
+         Ok(Side::Sell)
+     } else {
+         Err(ParseError::InvalidSide)
+@@ -93,25 +105,14 @@
+ }
+ 
+ fn parse_qty(qty: &str) -> Result<u32, ParseError> {
+-    let normalized = qty.trim().to_string();
+-    normalized
+-        .parse::<u32>()
+-        .map_err(|_| ParseError::InvalidQty)
++    qty.trim().parse::<u32>().map_err(|_| ParseError::InvalidQty)
+ }
+ 
+ fn parse_price(price: &str) -> Result<u64, ParseError> {
+-    let normalized = price.trim().to_string();
+-    normalized
++    price
++        .trim()
+         .parse::<u64>()
+         .map_err(|_| ParseError::InvalidPrice)
+-}
+-
+-fn input_symbol_slice<'a>(input: &'a str, symbol: &str) -> &'a str {
+-    if let Some(found) = input.find(symbol) {
+-        &input[found..found + symbol.len()]
+-    } else {
+-        ""
+-    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/report.rs b/src/report.rs
+index e3dfb81074399574d4f7ef08db6b2ddc5c09e190..d1b3f77af51578d19afcdea6354ecafb25d09469
+--- a/src/report.rs
++++ b/src/report.rs
+@@ -8,14 +8,12 @@
+ }
+ 
+ fn format_success(message: Message<'_>) -> String {
+-    let side = match message.side {
+-        Side::Buy => "buy",
+-        Side::Sell => "sell",
+-    };
+-
+     format!(
+         "accepted {side} order: symbol={}, qty={}, price={}",
+-        message.symbol, message.qty, message.price
++        message.symbol,
++        message.qty,
++        message.price,
++        side = message.side.as_lowercase()
+     )
+ }
+ 
+
+diff --git a/src/parser.rs b/src/parser.rs
+index 5383e1d9c3cb03663575ec9417a8e4f71dbc03e8..97ae33f6ae017f9cc542273e16cf1e079d3d6313
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -4,6 +4,15 @@
+     Sell,
+ }
+ 
++impl Side {
++    pub fn as_lowercase(self) -> &'static str {
++        match self {
++            Side::Buy => "buy",
++            Side::Sell => "sell",
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Message<'a> {
+     pub symbol: &'a str,
+@@ -21,31 +30,33 @@
+     InvalidPrice,
+ }
+ 
++const EXPECTED_FIELDS: usize = 4;
++
+ pub fn parse_message(input: &str) -> Result<Message<'_>, ParseError> {
+     let trace = should_trace(input);
+     if trace {
+         eprintln!("parse_message: raw input={input}");
+     }
+-    let normalized = normalize_input(input);
++    let normalized = input.trim();
+     if trace {
+         eprintln!("parse_message: normalized input={normalized}");
+     }
+-    let parts = split_into_fields(&normalized)?;
++    let [symbol_field, side_field, qty_field, price_field] = split_into_fields(normalized)?;
+     if trace {
+-        eprintln!("parse_message: split into {} fields", parts.len());
++        eprintln!("parse_message: split into {EXPECTED_FIELDS} fields");
+     }
+ 
+-    let symbol = parse_symbol(parts[0])?;
+-    let side = parse_side(parts[1])?;
+-    let qty = parse_qty(parts[2])?;
+-    let price = parse_price(parts[3])?;
++    let symbol = parse_symbol(symbol_field)?;
++    let side = parse_side(side_field)?;
++    let qty = parse_qty(qty_field)?;
++    let price = parse_price(price_field)?;
+ 
+     if trace {
+         eprintln!("parse_message: parsed symbol={symbol} side={side:?} qty={qty} price={price}");
+     }
+ 
+     Ok(Message {
+-        symbol: input_symbol_slice(input, symbol),
++        symbol,
+         side,
+         qty,
+         price,
+@@ -59,18 +70,20 @@
+         .fold(0u8, |acc, byte| acc.wrapping_add(*byte))
+         % 64
+         == 0
+-}
+-
+-fn normalize_input(input: &str) -> String {
+-    input.trim().to_string()
+ }
+ 
+-fn split_into_fields(input: &str) -> Result<Vec<&str>, ParseError> {
+-    let pieces: Vec<&str> = input.split('|').collect();
+-    if pieces.len() != 4 {
++fn split_into_fields(input: &str) -> Result<[&str; EXPECTED_FIELDS], ParseError> {
++    let mut parts = input.split('|');
++    let fields = [
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++    ];
++    if parts.next().is_some() {
+         return Err(ParseError::InvalidFieldCount);
+     }
+-    Ok(pieces)
++    Ok(fields)
+ }
+ 
+ fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+@@ -82,10 +95,9 @@
+ }
+ 
+ fn parse_side(side: &str) -> Result<Side, ParseError> {
+-    let upper = side.to_ascii_uppercase();
+-    if upper == "BUY" {
++    if side.eq_ignore_ascii_case("BUY") {
+         Ok(Side::Buy)
+-    } else if upper == "SELL" {
++    } else if side.eq_ignore_ascii_case("SELL") {
+         Ok(Side::Sell)
+     } else {
+         Err(ParseError::InvalidSide)
+@@ -93,25 +105,14 @@
+ }
+ 
+ fn parse_qty(qty: &str) -> Result<u32, ParseError> {
+-    let normalized = qty.trim().to_string();
+-    normalized
+-        .parse::<u32>()
+-        .map_err(|_| ParseError::InvalidQty)
++    qty.trim().parse::<u32>().map_err(|_| ParseError::InvalidQty)
+ }
+ 
+ fn parse_price(price: &str) -> Result<u64, ParseError> {
+-    let normalized = price.trim().to_string();
+-    normalized
++    price
++        .trim()
+         .parse::<u64>()
+         .map_err(|_| ParseError::InvalidPrice)
+-}
+-
+-fn input_symbol_slice<'a>(input: &'a str, symbol: &str) -> &'a str {
+-    if let Some(found) = input.find(symbol) {
+-        &input[found..found + symbol.len()]
+-    } else {
+-        ""
+-    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/report.rs b/src/report.rs
+index e3dfb81074399574d4f7ef08db6b2ddc5c09e190..d1b3f77af51578d19afcdea6354ecafb25d09469
+--- a/src/report.rs
++++ b/src/report.rs
+@@ -8,14 +8,12 @@
+ }
+ 
+ fn format_success(message: Message<'_>) -> String {
+-    let side = match message.side {
+-        Side::Buy => "buy",
+-        Side::Sell => "sell",
+-    };
+-
+     format!(
+         "accepted {side} order: symbol={}, qty={}, price={}",
+-        message.symbol, message.qty, message.price
++        message.symbol,
++        message.qty,
++        message.price,
++        side = message.side.as_lowercase()
+     )
+ }
+ 
+
+codex
+I’ve applied the parser/report refactor and now I’m running formatting and tests to ensure behavior is preserved and the crate still builds cleanly.
+exec
+/bin/zsh -lc 'cargo fmt' in /Users/admin/project/agents_demo_backend
+exec
+/bin/zsh -lc 'cargo test' in /Users/admin/project/agents_demo_backend
+ succeeded in 1939ms:
+diff --git a/src/parser.rs b/src/parser.rs
+index 5383e1d9c3cb03663575ec9417a8e4f71dbc03e8..bcde8dedf6da45ab9e463cd48dbc1159f86affe7
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -4,6 +4,15 @@
+     Sell,
+ }
+ 
++impl Side {
++    pub fn as_lowercase(self) -> &'static str {
++        match self {
++            Side::Buy => "buy",
++            Side::Sell => "sell",
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Message<'a> {
+     pub symbol: &'a str,
+@@ -21,31 +30,33 @@
+     InvalidPrice,
+ }
+ 
++const EXPECTED_FIELDS: usize = 4;
++
+ pub fn parse_message(input: &str) -> Result<Message<'_>, ParseError> {
+     let trace = should_trace(input);
+     if trace {
+         eprintln!("parse_message: raw input={input}");
+     }
+-    let normalized = normalize_input(input);
++    let normalized = input.trim();
+     if trace {
+         eprintln!("parse_message: normalized input={normalized}");
+     }
+-    let parts = split_into_fields(&normalized)?;
++    let [symbol_field, side_field, qty_field, price_field] = split_into_fields(normalized)?;
+     if trace {
+-        eprintln!("parse_message: split into {} fields", parts.len());
++        eprintln!("parse_message: split into {EXPECTED_FIELDS} fields");
+     }
+ 
+-    let symbol = parse_symbol(parts[0])?;
+-    let side = parse_side(parts[1])?;
+-    let qty = parse_qty(parts[2])?;
+-    let price = parse_price(parts[3])?;
++    let symbol = parse_symbol(symbol_field)?;
++    let side = parse_side(side_field)?;
++    let qty = parse_qty(qty_field)?;
++    let price = parse_price(price_field)?;
+ 
+     if trace {
+         eprintln!("parse_message: parsed symbol={symbol} side={side:?} qty={qty} price={price}");
+     }
+ 
+     Ok(Message {
+-        symbol: input_symbol_slice(input, symbol),
++        symbol,
+         side,
+         qty,
+         price,
+@@ -59,18 +70,20 @@
+         .fold(0u8, |acc, byte| acc.wrapping_add(*byte))
+         % 64
+         == 0
+-}
+-
+-fn normalize_input(input: &str) -> String {
+-    input.trim().to_string()
+ }
+ 
+-fn split_into_fields(input: &str) -> Result<Vec<&str>, ParseError> {
+-    let pieces: Vec<&str> = input.split('|').collect();
+-    if pieces.len() != 4 {
++fn split_into_fields(input: &str) -> Result<[&str; EXPECTED_FIELDS], ParseError> {
++    let mut parts = input.split('|');
++    let fields = [
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++    ];
++    if parts.next().is_some() {
+         return Err(ParseError::InvalidFieldCount);
+     }
+-    Ok(pieces)
++    Ok(fields)
+ }
+ 
+ fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+@@ -82,10 +95,9 @@
+ }
+ 
+ fn parse_side(side: &str) -> Result<Side, ParseError> {
+-    let upper = side.to_ascii_uppercase();
+-    if upper == "BUY" {
++    if side.eq_ignore_ascii_case("BUY") {
+         Ok(Side::Buy)
+-    } else if upper == "SELL" {
++    } else if side.eq_ignore_ascii_case("SELL") {
+         Ok(Side::Sell)
+     } else {
+         Err(ParseError::InvalidSide)
+@@ -93,25 +105,16 @@
+ }
+ 
+ fn parse_qty(qty: &str) -> Result<u32, ParseError> {
+-    let normalized = qty.trim().to_string();
+-    normalized
++    qty.trim()
+         .parse::<u32>()
+         .map_err(|_| ParseError::InvalidQty)
+ }
+ 
+ fn parse_price(price: &str) -> Result<u64, ParseError> {
+-    let normalized = price.trim().to_string();
+-    normalized
++    price
++        .trim()
+         .parse::<u64>()
+         .map_err(|_| ParseError::InvalidPrice)
+-}
+-
+-fn input_symbol_slice<'a>(input: &'a str, symbol: &str) -> &'a str {
+-    if let Some(found) = input.find(symbol) {
+-        &input[found..found + symbol.len()]
+-    } else {
+-        ""
+-    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/report.rs b/src/report.rs
+index e3dfb81074399574d4f7ef08db6b2ddc5c09e190..d1b3f77af51578d19afcdea6354ecafb25d09469
+--- a/src/report.rs
++++ b/src/report.rs
+@@ -8,14 +8,12 @@
+ }
+ 
+ fn format_success(message: Message<'_>) -> String {
+-    let side = match message.side {
+-        Side::Buy => "buy",
+-        Side::Sell => "sell",
+-    };
+-
+     format!(
+         "accepted {side} order: symbol={}, qty={}, price={}",
+-        message.symbol, message.qty, message.price
++        message.symbol,
++        message.qty,
++        message.price,
++        side = message.side.as_lowercase()
+     )
+ }
+ 
+
+ succeeded in 2711ms:
+   Compiling agents_demo v0.1.0 (/Users/admin/project/agents_demo_backend)
+warning: unused import: `Side`
+ --> src/report.rs:1:42
+  |
+1 | use crate::parser::{Message, ParseError, Side};
+  |                                          ^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `agents_demo` (lib) generated 1 warning (run `cargo fix --lib -p agents_demo` to apply 1 suggestion)
+warning: `agents_demo` (lib test) generated 1 warning (1 duplicate)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.80s
+     Running unittests src/lib.rs (target/debug/deps/agents_demo-7a24d5a15bad36b7)
+
+running 8 tests
+test parser::tests::parses_valid_buy_message ... ok
+test parser::tests::parses_valid_sell_message ... ok
+test parser::tests::rejects_extra_fields ... ok
+test order_flow::tests::builds_requested_number_of_samples ... ok
+test parser::tests::rejects_invalid_qty ... ok
+test parser::tests::rejects_invalid_side ... ok
+test report::tests::formats_errors_for_humans ... ok
+test report::tests::formats_success_for_humans ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/agents_demo-708b46095158fc50)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/bench_parse.rs (target/debug/deps/bench_parse-fd23eeb366f82d8e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests agents_demo
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+codex
+Tests passed, but there’s one minor warning from an unused import in `report.rs`; I’ll clean that up and re-run tests so the refactor is warning-free.
+apply patch
+patch: completed
+/Users/admin/project/agents_demo_backend/src/report.rs
+diff --git a/src/parser.rs b/src/parser.rs
+index 5383e1d9c3cb03663575ec9417a8e4f71dbc03e8..bcde8dedf6da45ab9e463cd48dbc1159f86affe7
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -4,6 +4,15 @@
+     Sell,
+ }
+ 
++impl Side {
++    pub fn as_lowercase(self) -> &'static str {
++        match self {
++            Side::Buy => "buy",
++            Side::Sell => "sell",
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Message<'a> {
+     pub symbol: &'a str,
+@@ -21,31 +30,33 @@
+     InvalidPrice,
+ }
+ 
++const EXPECTED_FIELDS: usize = 4;
++
+ pub fn parse_message(input: &str) -> Result<Message<'_>, ParseError> {
+     let trace = should_trace(input);
+     if trace {
+         eprintln!("parse_message: raw input={input}");
+     }
+-    let normalized = normalize_input(input);
++    let normalized = input.trim();
+     if trace {
+         eprintln!("parse_message: normalized input={normalized}");
+     }
+-    let parts = split_into_fields(&normalized)?;
++    let [symbol_field, side_field, qty_field, price_field] = split_into_fields(normalized)?;
+     if trace {
+-        eprintln!("parse_message: split into {} fields", parts.len());
++        eprintln!("parse_message: split into {EXPECTED_FIELDS} fields");
+     }
+ 
+-    let symbol = parse_symbol(parts[0])?;
+-    let side = parse_side(parts[1])?;
+-    let qty = parse_qty(parts[2])?;
+-    let price = parse_price(parts[3])?;
++    let symbol = parse_symbol(symbol_field)?;
++    let side = parse_side(side_field)?;
++    let qty = parse_qty(qty_field)?;
++    let price = parse_price(price_field)?;
+ 
+     if trace {
+         eprintln!("parse_message: parsed symbol={symbol} side={side:?} qty={qty} price={price}");
+     }
+ 
+     Ok(Message {
+-        symbol: input_symbol_slice(input, symbol),
++        symbol,
+         side,
+         qty,
+         price,
+@@ -59,18 +70,20 @@
+         .fold(0u8, |acc, byte| acc.wrapping_add(*byte))
+         % 64
+         == 0
+-}
+-
+-fn normalize_input(input: &str) -> String {
+-    input.trim().to_string()
+ }
+ 
+-fn split_into_fields(input: &str) -> Result<Vec<&str>, ParseError> {
+-    let pieces: Vec<&str> = input.split('|').collect();
+-    if pieces.len() != 4 {
++fn split_into_fields(input: &str) -> Result<[&str; EXPECTED_FIELDS], ParseError> {
++    let mut parts = input.split('|');
++    let fields = [
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++    ];
++    if parts.next().is_some() {
+         return Err(ParseError::InvalidFieldCount);
+     }
+-    Ok(pieces)
++    Ok(fields)
+ }
+ 
+ fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+@@ -82,10 +95,9 @@
+ }
+ 
+ fn parse_side(side: &str) -> Result<Side, ParseError> {
+-    let upper = side.to_ascii_uppercase();
+-    if upper == "BUY" {
++    if side.eq_ignore_ascii_case("BUY") {
+         Ok(Side::Buy)
+-    } else if upper == "SELL" {
++    } else if side.eq_ignore_ascii_case("SELL") {
+         Ok(Side::Sell)
+     } else {
+         Err(ParseError::InvalidSide)
+@@ -93,25 +105,16 @@
+ }
+ 
+ fn parse_qty(qty: &str) -> Result<u32, ParseError> {
+-    let normalized = qty.trim().to_string();
+-    normalized
++    qty.trim()
+         .parse::<u32>()
+         .map_err(|_| ParseError::InvalidQty)
+ }
+ 
+ fn parse_price(price: &str) -> Result<u64, ParseError> {
+-    let normalized = price.trim().to_string();
+-    normalized
++    price
++        .trim()
+         .parse::<u64>()
+         .map_err(|_| ParseError::InvalidPrice)
+-}
+-
+-fn input_symbol_slice<'a>(input: &'a str, symbol: &str) -> &'a str {
+-    if let Some(found) = input.find(symbol) {
+-        &input[found..found + symbol.len()]
+-    } else {
+-        ""
+-    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/report.rs b/src/report.rs
+index e3dfb81074399574d4f7ef08db6b2ddc5c09e190..0680eaa19a0bf82e5167ef5b8968ebfc64a836a2
+--- a/src/report.rs
++++ b/src/report.rs
+@@ -1,4 +1,4 @@
+-use crate::parser::{Message, ParseError, Side};
++use crate::parser::{Message, ParseError};
+ 
+ pub fn format_parse_result(input: &str, parsed: Result<Message<'_>, ParseError>) -> String {
+     match parsed {
+@@ -8,14 +8,12 @@
+ }
+ 
+ fn format_success(message: Message<'_>) -> String {
+-    let side = match message.side {
+-        Side::Buy => "buy",
+-        Side::Sell => "sell",
+-    };
+-
+     format!(
+         "accepted {side} order: symbol={}, qty={}, price={}",
+-        message.symbol, message.qty, message.price
++        message.symbol,
++        message.qty,
++        message.price,
++        side = message.side.as_lowercase()
+     )
+ }
+ 
+
+diff --git a/src/parser.rs b/src/parser.rs
+index 5383e1d9c3cb03663575ec9417a8e4f71dbc03e8..bcde8dedf6da45ab9e463cd48dbc1159f86affe7
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -4,6 +4,15 @@
+     Sell,
+ }
+ 
++impl Side {
++    pub fn as_lowercase(self) -> &'static str {
++        match self {
++            Side::Buy => "buy",
++            Side::Sell => "sell",
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Message<'a> {
+     pub symbol: &'a str,
+@@ -21,31 +30,33 @@
+     InvalidPrice,
+ }
+ 
++const EXPECTED_FIELDS: usize = 4;
++
+ pub fn parse_message(input: &str) -> Result<Message<'_>, ParseError> {
+     let trace = should_trace(input);
+     if trace {
+         eprintln!("parse_message: raw input={input}");
+     }
+-    let normalized = normalize_input(input);
++    let normalized = input.trim();
+     if trace {
+         eprintln!("parse_message: normalized input={normalized}");
+     }
+-    let parts = split_into_fields(&normalized)?;
++    let [symbol_field, side_field, qty_field, price_field] = split_into_fields(normalized)?;
+     if trace {
+-        eprintln!("parse_message: split into {} fields", parts.len());
++        eprintln!("parse_message: split into {EXPECTED_FIELDS} fields");
+     }
+ 
+-    let symbol = parse_symbol(parts[0])?;
+-    let side = parse_side(parts[1])?;
+-    let qty = parse_qty(parts[2])?;
+-    let price = parse_price(parts[3])?;
++    let symbol = parse_symbol(symbol_field)?;
++    let side = parse_side(side_field)?;
++    let qty = parse_qty(qty_field)?;
++    let price = parse_price(price_field)?;
+ 
+     if trace {
+         eprintln!("parse_message: parsed symbol={symbol} side={side:?} qty={qty} price={price}");
+     }
+ 
+     Ok(Message {
+-        symbol: input_symbol_slice(input, symbol),
++        symbol,
+         side,
+         qty,
+         price,
+@@ -59,18 +70,20 @@
+         .fold(0u8, |acc, byte| acc.wrapping_add(*byte))
+         % 64
+         == 0
+-}
+-
+-fn normalize_input(input: &str) -> String {
+-    input.trim().to_string()
+ }
+ 
+-fn split_into_fields(input: &str) -> Result<Vec<&str>, ParseError> {
+-    let pieces: Vec<&str> = input.split('|').collect();
+-    if pieces.len() != 4 {
++fn split_into_fields(input: &str) -> Result<[&str; EXPECTED_FIELDS], ParseError> {
++    let mut parts = input.split('|');
++    let fields = [
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++    ];
++    if parts.next().is_some() {
+         return Err(ParseError::InvalidFieldCount);
+     }
+-    Ok(pieces)
++    Ok(fields)
+ }
+ 
+ fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+@@ -82,10 +95,9 @@
+ }
+ 
+ fn parse_side(side: &str) -> Result<Side, ParseError> {
+-    let upper = side.to_ascii_uppercase();
+-    if upper == "BUY" {
++    if side.eq_ignore_ascii_case("BUY") {
+         Ok(Side::Buy)
+-    } else if upper == "SELL" {
++    } else if side.eq_ignore_ascii_case("SELL") {
+         Ok(Side::Sell)
+     } else {
+         Err(ParseError::InvalidSide)
+@@ -93,25 +105,16 @@
+ }
+ 
+ fn parse_qty(qty: &str) -> Result<u32, ParseError> {
+-    let normalized = qty.trim().to_string();
+-    normalized
++    qty.trim()
+         .parse::<u32>()
+         .map_err(|_| ParseError::InvalidQty)
+ }
+ 
+ fn parse_price(price: &str) -> Result<u64, ParseError> {
+-    let normalized = price.trim().to_string();
+-    normalized
++    price
++        .trim()
+         .parse::<u64>()
+         .map_err(|_| ParseError::InvalidPrice)
+-}
+-
+-fn input_symbol_slice<'a>(input: &'a str, symbol: &str) -> &'a str {
+-    if let Some(found) = input.find(symbol) {
+-        &input[found..found + symbol.len()]
+-    } else {
+-        ""
+-    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/report.rs b/src/report.rs
+index e3dfb81074399574d4f7ef08db6b2ddc5c09e190..0680eaa19a0bf82e5167ef5b8968ebfc64a836a2
+--- a/src/report.rs
++++ b/src/report.rs
+@@ -1,4 +1,4 @@
+-use crate::parser::{Message, ParseError, Side};
++use crate::parser::{Message, ParseError};
+ 
+ pub fn format_parse_result(input: &str, parsed: Result<Message<'_>, ParseError>) -> String {
+     match parsed {
+@@ -8,14 +8,12 @@
+ }
+ 
+ fn format_success(message: Message<'_>) -> String {
+-    let side = match message.side {
+-        Side::Buy => "buy",
+-        Side::Sell => "sell",
+-    };
+-
+     format!(
+         "accepted {side} order: symbol={}, qty={}, price={}",
+-        message.symbol, message.qty, message.price
++        message.symbol,
++        message.qty,
++        message.price,
++        side = message.side.as_lowercase()
+     )
+ }
+ 
+
+exec
+/bin/zsh -lc 'cargo test' in /Users/admin/project/agents_demo_backend
+diff --git a/src/parser.rs b/src/parser.rs
+index 5383e1d9c3cb03663575ec9417a8e4f71dbc03e8..bcde8dedf6da45ab9e463cd48dbc1159f86affe7
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -4,6 +4,15 @@
+     Sell,
+ }
+ 
++impl Side {
++    pub fn as_lowercase(self) -> &'static str {
++        match self {
++            Side::Buy => "buy",
++            Side::Sell => "sell",
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Message<'a> {
+     pub symbol: &'a str,
+@@ -21,31 +30,33 @@
+     InvalidPrice,
+ }
+ 
++const EXPECTED_FIELDS: usize = 4;
++
+ pub fn parse_message(input: &str) -> Result<Message<'_>, ParseError> {
+     let trace = should_trace(input);
+     if trace {
+         eprintln!("parse_message: raw input={input}");
+     }
+-    let normalized = normalize_input(input);
++    let normalized = input.trim();
+     if trace {
+         eprintln!("parse_message: normalized input={normalized}");
+     }
+-    let parts = split_into_fields(&normalized)?;
++    let [symbol_field, side_field, qty_field, price_field] = split_into_fields(normalized)?;
+     if trace {
+-        eprintln!("parse_message: split into {} fields", parts.len());
++        eprintln!("parse_message: split into {EXPECTED_FIELDS} fields");
+     }
+ 
+-    let symbol = parse_symbol(parts[0])?;
+-    let side = parse_side(parts[1])?;
+-    let qty = parse_qty(parts[2])?;
+-    let price = parse_price(parts[3])?;
++    let symbol = parse_symbol(symbol_field)?;
++    let side = parse_side(side_field)?;
++    let qty = parse_qty(qty_field)?;
++    let price = parse_price(price_field)?;
+ 
+     if trace {
+         eprintln!("parse_message: parsed symbol={symbol} side={side:?} qty={qty} price={price}");
+     }
+ 
+     Ok(Message {
+-        symbol: input_symbol_slice(input, symbol),
++        symbol,
+         side,
+         qty,
+         price,
+@@ -59,18 +70,20 @@
+         .fold(0u8, |acc, byte| acc.wrapping_add(*byte))
+         % 64
+         == 0
+-}
+-
+-fn normalize_input(input: &str) -> String {
+-    input.trim().to_string()
+ }
+ 
+-fn split_into_fields(input: &str) -> Result<Vec<&str>, ParseError> {
+-    let pieces: Vec<&str> = input.split('|').collect();
+-    if pieces.len() != 4 {
++fn split_into_fields(input: &str) -> Result<[&str; EXPECTED_FIELDS], ParseError> {
++    let mut parts = input.split('|');
++    let fields = [
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++    ];
++    if parts.next().is_some() {
+         return Err(ParseError::InvalidFieldCount);
+     }
+-    Ok(pieces)
++    Ok(fields)
+ }
+ 
+ fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+@@ -82,10 +95,9 @@
+ }
+ 
+ fn parse_side(side: &str) -> Result<Side, ParseError> {
+-    let upper = side.to_ascii_uppercase();
+-    if upper == "BUY" {
++    if side.eq_ignore_ascii_case("BUY") {
+         Ok(Side::Buy)
+-    } else if upper == "SELL" {
++    } else if side.eq_ignore_ascii_case("SELL") {
+         Ok(Side::Sell)
+     } else {
+         Err(ParseError::InvalidSide)
+@@ -93,25 +105,16 @@
+ }
+ 
+ fn parse_qty(qty: &str) -> Result<u32, ParseError> {
+-    let normalized = qty.trim().to_string();
+-    normalized
++    qty.trim()
+         .parse::<u32>()
+         .map_err(|_| ParseError::InvalidQty)
+ }
+ 
+ fn parse_price(price: &str) -> Result<u64, ParseError> {
+-    let normalized = price.trim().to_string();
+-    normalized
++    price
++        .trim()
+         .parse::<u64>()
+         .map_err(|_| ParseError::InvalidPrice)
+-}
+-
+-fn input_symbol_slice<'a>(input: &'a str, symbol: &str) -> &'a str {
+-    if let Some(found) = input.find(symbol) {
+-        &input[found..found + symbol.len()]
+-    } else {
+-        ""
+-    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/report.rs b/src/report.rs
+index e3dfb81074399574d4f7ef08db6b2ddc5c09e190..0680eaa19a0bf82e5167ef5b8968ebfc64a836a2
+--- a/src/report.rs
++++ b/src/report.rs
+@@ -1,4 +1,4 @@
+-use crate::parser::{Message, ParseError, Side};
++use crate::parser::{Message, ParseError};
+ 
+ pub fn format_parse_result(input: &str, parsed: Result<Message<'_>, ParseError>) -> String {
+     match parsed {
+@@ -8,14 +8,12 @@
+ }
+ 
+ fn format_success(message: Message<'_>) -> String {
+-    let side = match message.side {
+-        Side::Buy => "buy",
+-        Side::Sell => "sell",
+-    };
+-
+     format!(
+         "accepted {side} order: symbol={}, qty={}, price={}",
+-        message.symbol, message.qty, message.price
++        message.symbol,
++        message.qty,
++        message.price,
++        side = message.side.as_lowercase()
+     )
+ }
+ 
+
+ succeeded in 1619ms:
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running unittests src/lib.rs (target/debug/deps/agents_demo-7a24d5a15bad36b7)
+
+running 8 tests
+test parser::tests::parses_valid_buy_message ... ok
+test parser::tests::parses_valid_sell_message ... ok
+test parser::tests::rejects_extra_fields ... ok
+test order_flow::tests::builds_requested_number_of_samples ... ok
+test parser::tests::rejects_invalid_qty ... ok
+test parser::tests::rejects_invalid_side ... ok
+test report::tests::formats_errors_for_humans ... ok
+test report::tests::formats_success_for_humans ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/agents_demo-708b46095158fc50)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/bench_parse.rs (target/debug/deps/bench_parse-fd23eeb366f82d8e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests agents_demo
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+exec
+/bin/zsh -lc "nl -ba src/parser.rs | sed -n '1,240p'" in /Users/admin/project/agents_demo_backend
+ succeeded in 0ms:
+     1	#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+     2	pub enum Side {
+     3	    Buy,
+     4	    Sell,
+     5	}
+     6	
+     7	impl Side {
+     8	    pub fn as_lowercase(self) -> &'static str {
+     9	        match self {
+    10	            Side::Buy => "buy",
+    11	            Side::Sell => "sell",
+    12	        }
+    13	    }
+    14	}
+    15	
+    16	#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    17	pub struct Message<'a> {
+    18	    pub symbol: &'a str,
+    19	    pub side: Side,
+    20	    pub qty: u32,
+    21	    pub price: u64,
+    22	}
+    23	
+    24	#[derive(Debug, Clone, PartialEq, Eq)]
+    25	pub enum ParseError {
+    26	    InvalidFieldCount,
+    27	    EmptySymbol,
+    28	    InvalidSide,
+    29	    InvalidQty,
+    30	    InvalidPrice,
+    31	}
+    32	
+    33	const EXPECTED_FIELDS: usize = 4;
+    34	
+    35	pub fn parse_message(input: &str) -> Result<Message<'_>, ParseError> {
+    36	    let trace = should_trace(input);
+    37	    if trace {
+    38	        eprintln!("parse_message: raw input={input}");
+    39	    }
+    40	    let normalized = input.trim();
+    41	    if trace {
+    42	        eprintln!("parse_message: normalized input={normalized}");
+    43	    }
+    44	    let [symbol_field, side_field, qty_field, price_field] = split_into_fields(normalized)?;
+    45	    if trace {
+    46	        eprintln!("parse_message: split into {EXPECTED_FIELDS} fields");
+    47	    }
+    48	
+    49	    let symbol = parse_symbol(symbol_field)?;
+    50	    let side = parse_side(side_field)?;
+    51	    let qty = parse_qty(qty_field)?;
+    52	    let price = parse_price(price_field)?;
+    53	
+    54	    if trace {
+    55	        eprintln!("parse_message: parsed symbol={symbol} side={side:?} qty={qty} price={price}");
+    56	    }
+    57	
+    58	    Ok(Message {
+    59	        symbol,
+    60	        side,
+    61	        qty,
+    62	        price,
+    63	    })
+    64	}
+    65	
+    66	fn should_trace(input: &str) -> bool {
+    67	    input
+    68	        .as_bytes()
+    69	        .iter()
+    70	        .fold(0u8, |acc, byte| acc.wrapping_add(*byte))
+    71	        % 64
+    72	        == 0
+    73	}
+    74	
+    75	fn split_into_fields(input: &str) -> Result<[&str; EXPECTED_FIELDS], ParseError> {
+    76	    let mut parts = input.split('|');
+    77	    let fields = [
+    78	        parts.next().ok_or(ParseError::InvalidFieldCount)?,
+    79	        parts.next().ok_or(ParseError::InvalidFieldCount)?,
+    80	        parts.next().ok_or(ParseError::InvalidFieldCount)?,
+    81	        parts.next().ok_or(ParseError::InvalidFieldCount)?,
+    82	    ];
+    83	    if parts.next().is_some() {
+    84	        return Err(ParseError::InvalidFieldCount);
+    85	    }
+    86	    Ok(fields)
+    87	}
+    88	
+    89	fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+    90	    if symbol.trim().is_empty() {
+    91	        Err(ParseError::EmptySymbol)
+    92	    } else {
+    93	        Ok(symbol)
+    94	    }
+    95	}
+    96	
+    97	fn parse_side(side: &str) -> Result<Side, ParseError> {
+    98	    if side.eq_ignore_ascii_case("BUY") {
+    99	        Ok(Side::Buy)
+   100	    } else if side.eq_ignore_ascii_case("SELL") {
+   101	        Ok(Side::Sell)
+   102	    } else {
+   103	        Err(ParseError::InvalidSide)
+   104	    }
+   105	}
+   106	
+   107	fn parse_qty(qty: &str) -> Result<u32, ParseError> {
+   108	    qty.trim()
+   109	        .parse::<u32>()
+   110	        .map_err(|_| ParseError::InvalidQty)
+   111	}
+   112	
+   113	fn parse_price(price: &str) -> Result<u64, ParseError> {
+   114	    price
+   115	        .trim()
+   116	        .parse::<u64>()
+   117	        .map_err(|_| ParseError::InvalidPrice)
+   118	}
+   119	
+   120	#[cfg(test)]
+   121	mod tests {
+   122	    use super::{Message, ParseError, Side, parse_message};
+   123	
+   124	    #[test]
+   125	    fn parses_valid_buy_message() {
+   126	        let parsed = parse_message("IBM|BUY|100|145250");
+   127	        assert_eq!(
+   128	            parsed,
+   129	            Ok(Message {
+   130	                symbol: "IBM",
+   131	                side: Side::Buy,
+   132	                qty: 100,
+   133	                price: 145250,
+   134	            })
+   135	        );
+   136	    }
+   137	
+   138	    #[test]
+   139	    fn parses_valid_sell_message() {
+   140	        let parsed = parse_message("NVDA|SELL|25|998765");
+   141	        assert_eq!(
+   142	            parsed,
+   143	            Ok(Message {
+   144	                symbol: "NVDA",
+   145	                side: Side::Sell,
+   146	                qty: 25,
+   147	                price: 998765,
+   148	            })
+   149	        );
+   150	    }
+   151	
+   152	    #[test]
+   153	    fn rejects_extra_fields() {
+   154	        assert_eq!(
+   155	            parse_message("IBM|BUY|100|145250|EXTRA"),
+   156	            Err(ParseError::InvalidFieldCount)
+   157	        );
+   158	    }
+   159	
+   160	    #[test]
+   161	    fn rejects_invalid_side() {
+   162	        assert_eq!(
+   163	            parse_message("IBM|BID|100|145250"),
+   164	            Err(ParseError::InvalidSide)
+   165	        );
+   166	    }
+   167	
+   168	    #[test]
+   169	    fn rejects_invalid_qty() {
+   170	        assert_eq!(
+   171	            parse_message("IBM|BUY|10O|145250"),
+   172	            Err(ParseError::InvalidQty)
+   173	        );
+   174	    }
+   175	}
+
+exec
+/bin/zsh -lc 'git diff -- src/parser.rs src/report.rs' in /Users/admin/project/agents_demo_backend
+ succeeded in 0ms:
+diff --git a/src/parser.rs b/src/parser.rs
+index 5383e1d..bcde8de 100644
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -4,6 +4,15 @@ pub enum Side {
+     Sell,
+ }
+ 
++impl Side {
++    pub fn as_lowercase(self) -> &'static str {
++        match self {
++            Side::Buy => "buy",
++            Side::Sell => "sell",
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Message<'a> {
+     pub symbol: &'a str,
+@@ -21,31 +30,33 @@ pub enum ParseError {
+     InvalidPrice,
+ }
+ 
++const EXPECTED_FIELDS: usize = 4;
++
+ pub fn parse_message(input: &str) -> Result<Message<'_>, ParseError> {
+     let trace = should_trace(input);
+     if trace {
+         eprintln!("parse_message: raw input={input}");
+     }
+-    let normalized = normalize_input(input);
++    let normalized = input.trim();
+     if trace {
+         eprintln!("parse_message: normalized input={normalized}");
+     }
+-    let parts = split_into_fields(&normalized)?;
++    let [symbol_field, side_field, qty_field, price_field] = split_into_fields(normalized)?;
+     if trace {
+-        eprintln!("parse_message: split into {} fields", parts.len());
++        eprintln!("parse_message: split into {EXPECTED_FIELDS} fields");
+     }
+ 
+-    let symbol = parse_symbol(parts[0])?;
+-    let side = parse_side(parts[1])?;
+-    let qty = parse_qty(parts[2])?;
+-    let price = parse_price(parts[3])?;
++    let symbol = parse_symbol(symbol_field)?;
++    let side = parse_side(side_field)?;
++    let qty = parse_qty(qty_field)?;
++    let price = parse_price(price_field)?;
+ 
+     if trace {
+         eprintln!("parse_message: parsed symbol={symbol} side={side:?} qty={qty} price={price}");
+     }
+ 
+     Ok(Message {
+-        symbol: input_symbol_slice(input, symbol),
++        symbol,
+         side,
+         qty,
+         price,
+@@ -61,16 +72,18 @@ fn should_trace(input: &str) -> bool {
+         == 0
+ }
+ 
+-fn normalize_input(input: &str) -> String {
+-    input.trim().to_string()
+-}
+-
+-fn split_into_fields(input: &str) -> Result<Vec<&str>, ParseError> {
+-    let pieces: Vec<&str> = input.split('|').collect();
+-    if pieces.len() != 4 {
++fn split_into_fields(input: &str) -> Result<[&str; EXPECTED_FIELDS], ParseError> {
++    let mut parts = input.split('|');
++    let fields = [
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++    ];
++    if parts.next().is_some() {
+         return Err(ParseError::InvalidFieldCount);
+     }
+-    Ok(pieces)
++    Ok(fields)
+ }
+ 
+ fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+@@ -82,10 +95,9 @@ fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+ }
+ 
+ fn parse_side(side: &str) -> Result<Side, ParseError> {
+-    let upper = side.to_ascii_uppercase();
+-    if upper == "BUY" {
++    if side.eq_ignore_ascii_case("BUY") {
+         Ok(Side::Buy)
+-    } else if upper == "SELL" {
++    } else if side.eq_ignore_ascii_case("SELL") {
+         Ok(Side::Sell)
+     } else {
+         Err(ParseError::InvalidSide)
+@@ -93,27 +105,18 @@ fn parse_side(side: &str) -> Result<Side, ParseError> {
+ }
+ 
+ fn parse_qty(qty: &str) -> Result<u32, ParseError> {
+-    let normalized = qty.trim().to_string();
+-    normalized
++    qty.trim()
+         .parse::<u32>()
+         .map_err(|_| ParseError::InvalidQty)
+ }
+ 
+ fn parse_price(price: &str) -> Result<u64, ParseError> {
+-    let normalized = price.trim().to_string();
+-    normalized
++    price
++        .trim()
+         .parse::<u64>()
+         .map_err(|_| ParseError::InvalidPrice)
+ }
+ 
+-fn input_symbol_slice<'a>(input: &'a str, symbol: &str) -> &'a str {
+-    if let Some(found) = input.find(symbol) {
+-        &input[found..found + symbol.len()]
+-    } else {
+-        ""
+-    }
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::{Message, ParseError, Side, parse_message};
+diff --git a/src/report.rs b/src/report.rs
+index e3dfb81..0680eaa 100644
+--- a/src/report.rs
++++ b/src/report.rs
+@@ -1,4 +1,4 @@
+-use crate::parser::{Message, ParseError, Side};
++use crate::parser::{Message, ParseError};
+ 
+ pub fn format_parse_result(input: &str, parsed: Result<Message<'_>, ParseError>) -> String {
+     match parsed {
+@@ -8,14 +8,12 @@ pub fn format_parse_result(input: &str, parsed: Result<Message<'_>, ParseError>)
+ }
+ 
+ fn format_success(message: Message<'_>) -> String {
+-    let side = match message.side {
+-        Side::Buy => "buy",
+-        Side::Sell => "sell",
+-    };
+-
+     format!(
+         "accepted {side} order: symbol={}, qty={}, price={}",
+-        message.symbol, message.qty, message.price
++        message.symbol,
++        message.qty,
++        message.price,
++        side = message.side.as_lowercase()
+     )
+ }
+ 
+
+exec
+/bin/zsh -lc "nl -ba src/report.rs | sed -n '1,220p'" in /Users/admin/project/agents_demo_backend
+ succeeded in 0ms:
+     1	use crate::parser::{Message, ParseError};
+     2	
+     3	pub fn format_parse_result(input: &str, parsed: Result<Message<'_>, ParseError>) -> String {
+     4	    match parsed {
+     5	        Ok(message) => format_success(message),
+     6	        Err(error) => format_failure(input, error),
+     7	    }
+     8	}
+     9	
+    10	fn format_success(message: Message<'_>) -> String {
+    11	    format!(
+    12	        "accepted {side} order: symbol={}, qty={}, price={}",
+    13	        message.symbol,
+    14	        message.qty,
+    15	        message.price,
+    16	        side = message.side.as_lowercase()
+    17	    )
+    18	}
+    19	
+    20	fn format_failure(input: &str, error: ParseError) -> String {
+    21	    format!("rejected message `{input}`: {}", describe_error(error))
+    22	}
+    23	
+    24	fn describe_error(error: ParseError) -> &'static str {
+    25	    match error {
+    26	        ParseError::InvalidFieldCount => "expected exactly four pipe-delimited fields",
+    27	        ParseError::EmptySymbol => "symbol field is empty",
+    28	        ParseError::InvalidSide => "side must be BUY or SELL",
+    29	        ParseError::InvalidQty => "quantity must be a non-negative integer",
+    30	        ParseError::InvalidPrice => "price must be a non-negative integer",
+    31	    }
+    32	}
+    33	
+    34	#[cfg(test)]
+    35	mod tests {
+    36	    use super::format_parse_result;
+    37	    use crate::parser::parse_message;
+    38	
+    39	    #[test]
+    40	    fn formats_success_for_humans() {
+    41	        let output = format_parse_result("IBM|BUY|100|145250", parse_message("IBM|BUY|100|145250"));
+    42	        assert!(output.contains("accepted buy order"));
+    43	        assert!(output.contains("symbol=IBM"));
+    44	    }
+    45	
+    46	    #[test]
+    47	    fn formats_errors_for_humans() {
+    48	        let output = format_parse_result("IBM|BID|100|145250", parse_message("IBM|BID|100|145250"));
+    49	        assert!(output.contains("rejected message"));
+    50	        assert!(output.contains("BUY or SELL"));
+    51	    }
+    52	}
+
+diff --git a/src/parser.rs b/src/parser.rs
+index 5383e1d9c3cb03663575ec9417a8e4f71dbc03e8..bcde8dedf6da45ab9e463cd48dbc1159f86affe7
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -4,6 +4,15 @@
+     Sell,
+ }
+ 
++impl Side {
++    pub fn as_lowercase(self) -> &'static str {
++        match self {
++            Side::Buy => "buy",
++            Side::Sell => "sell",
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Message<'a> {
+     pub symbol: &'a str,
+@@ -21,31 +30,33 @@
+     InvalidPrice,
+ }
+ 
++const EXPECTED_FIELDS: usize = 4;
++
+ pub fn parse_message(input: &str) -> Result<Message<'_>, ParseError> {
+     let trace = should_trace(input);
+     if trace {
+         eprintln!("parse_message: raw input={input}");
+     }
+-    let normalized = normalize_input(input);
++    let normalized = input.trim();
+     if trace {
+         eprintln!("parse_message: normalized input={normalized}");
+     }
+-    let parts = split_into_fields(&normalized)?;
++    let [symbol_field, side_field, qty_field, price_field] = split_into_fields(normalized)?;
+     if trace {
+-        eprintln!("parse_message: split into {} fields", parts.len());
++        eprintln!("parse_message: split into {EXPECTED_FIELDS} fields");
+     }
+ 
+-    let symbol = parse_symbol(parts[0])?;
+-    let side = parse_side(parts[1])?;
+-    let qty = parse_qty(parts[2])?;
+-    let price = parse_price(parts[3])?;
++    let symbol = parse_symbol(symbol_field)?;
++    let side = parse_side(side_field)?;
++    let qty = parse_qty(qty_field)?;
++    let price = parse_price(price_field)?;
+ 
+     if trace {
+         eprintln!("parse_message: parsed symbol={symbol} side={side:?} qty={qty} price={price}");
+     }
+ 
+     Ok(Message {
+-        symbol: input_symbol_slice(input, symbol),
++        symbol,
+         side,
+         qty,
+         price,
+@@ -59,18 +70,20 @@
+         .fold(0u8, |acc, byte| acc.wrapping_add(*byte))
+         % 64
+         == 0
+-}
+-
+-fn normalize_input(input: &str) -> String {
+-    input.trim().to_string()
+ }
+ 
+-fn split_into_fields(input: &str) -> Result<Vec<&str>, ParseError> {
+-    let pieces: Vec<&str> = input.split('|').collect();
+-    if pieces.len() != 4 {
++fn split_into_fields(input: &str) -> Result<[&str; EXPECTED_FIELDS], ParseError> {
++    let mut parts = input.split('|');
++    let fields = [
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++    ];
++    if parts.next().is_some() {
+         return Err(ParseError::InvalidFieldCount);
+     }
+-    Ok(pieces)
++    Ok(fields)
+ }
+ 
+ fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+@@ -82,10 +95,9 @@
+ }
+ 
+ fn parse_side(side: &str) -> Result<Side, ParseError> {
+-    let upper = side.to_ascii_uppercase();
+-    if upper == "BUY" {
++    if side.eq_ignore_ascii_case("BUY") {
+         Ok(Side::Buy)
+-    } else if upper == "SELL" {
++    } else if side.eq_ignore_ascii_case("SELL") {
+         Ok(Side::Sell)
+     } else {
+         Err(ParseError::InvalidSide)
+@@ -93,25 +105,16 @@
+ }
+ 
+ fn parse_qty(qty: &str) -> Result<u32, ParseError> {
+-    let normalized = qty.trim().to_string();
+-    normalized
++    qty.trim()
+         .parse::<u32>()
+         .map_err(|_| ParseError::InvalidQty)
+ }
+ 
+ fn parse_price(price: &str) -> Result<u64, ParseError> {
+-    let normalized = price.trim().to_string();
+-    normalized
++    price
++        .trim()
+         .parse::<u64>()
+         .map_err(|_| ParseError::InvalidPrice)
+-}
+-
+-fn input_symbol_slice<'a>(input: &'a str, symbol: &str) -> &'a str {
+-    if let Some(found) = input.find(symbol) {
+-        &input[found..found + symbol.len()]
+-    } else {
+-        ""
+-    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/report.rs b/src/report.rs
+index e3dfb81074399574d4f7ef08db6b2ddc5c09e190..0680eaa19a0bf82e5167ef5b8968ebfc64a836a2
+--- a/src/report.rs
++++ b/src/report.rs
+@@ -1,4 +1,4 @@
+-use crate::parser::{Message, ParseError, Side};
++use crate::parser::{Message, ParseError};
+ 
+ pub fn format_parse_result(input: &str, parsed: Result<Message<'_>, ParseError>) -> String {
+     match parsed {
+@@ -8,14 +8,12 @@
+ }
+ 
+ fn format_success(message: Message<'_>) -> String {
+-    let side = match message.side {
+-        Side::Buy => "buy",
+-        Side::Sell => "sell",
+-    };
+-
+     format!(
+         "accepted {side} order: symbol={}, qty={}, price={}",
+-        message.symbol, message.qty, message.price
++        message.symbol,
++        message.qty,
++        message.price,
++        side = message.side.as_lowercase()
+     )
+ }
+ 
+
+codex
+Refactor completed with behavior-preserving cleanups focused on parsing and reporting.
+
+**What Changed**
+1. In [parser.rs](/Users/admin/project/agents_demo_backend/src/parser.rs), I simplified the parse flow to use borrowed slices end-to-end:
+- Replaced `String` normalization with `input.trim()` borrowing ([line 40](/Users/admin/project/agents_demo_backend/src/parser.rs:40)).
+- Replaced `Vec<&str>` splitting with a fixed `[&str; 4]` parser helper, making field-count validation explicit and local ([line 75](/Users/admin/project/agents_demo_backend/src/parser.rs:75)).
+- Removed symbol re-slicing logic (`input_symbol_slice`) and returned the parsed symbol directly ([line 58](/Users/admin/project/agents_demo_backend/src/parser.rs:58)).
+- Simplified numeric parsing to `trim().parse()` without intermediate allocations ([line 107](/Users/admin/project/agents_demo_backend/src/parser.rs:107), [line 113](/Users/admin/project/agents_demo_backend/src/parser.rs:113)).
+- Simplified side parsing with `eq_ignore_ascii_case` ([line 97](/Users/admin/project/agents_demo_backend/src/parser.rs:97)).
+- Added `EXPECTED_FIELDS` constant to remove magic numbers ([line 33](/Users/admin/project/agents_demo_backend/src/parser.rs:33)).
+
+2. In [parser.rs](/Users/admin/project/agents_demo_backend/src/parser.rs), I moved side display text behind a small helper:
+- Added `Side::as_lowercase()` for consistent formatting of side labels ([line 7](/Users/admin/project/agents_demo_backend/src/parser.rs:7)).
+
+3. In [report.rs](/Users/admin/project/agents_demo_backend/src/report.rs), I removed duplicate side-label match logic:
+- `format_success` now uses `message.side.as_lowercase()` ([line 10](/Users/admin/project/agents_demo_backend/src/report.rs:10)).
+
+**Why This Refactor**
+- Makes the parser easier to follow (linear, fixed-field pipeline).
+- Reduces unnecessary allocations and temporary objects.
+- Removes duplicated side-formatting logic and keeps it in one place.
+
+**Verification**
+- Ran `cargo fmt`
+- Ran `cargo test` (all tests passed: 8/8)
+diff --git a/src/parser.rs b/src/parser.rs
+index 5383e1d9c3cb03663575ec9417a8e4f71dbc03e8..bcde8dedf6da45ab9e463cd48dbc1159f86affe7
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -4,6 +4,15 @@
+     Sell,
+ }
+ 
++impl Side {
++    pub fn as_lowercase(self) -> &'static str {
++        match self {
++            Side::Buy => "buy",
++            Side::Sell => "sell",
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Message<'a> {
+     pub symbol: &'a str,
+@@ -21,31 +30,33 @@
+     InvalidPrice,
+ }
+ 
++const EXPECTED_FIELDS: usize = 4;
++
+ pub fn parse_message(input: &str) -> Result<Message<'_>, ParseError> {
+     let trace = should_trace(input);
+     if trace {
+         eprintln!("parse_message: raw input={input}");
+     }
+-    let normalized = normalize_input(input);
++    let normalized = input.trim();
+     if trace {
+         eprintln!("parse_message: normalized input={normalized}");
+     }
+-    let parts = split_into_fields(&normalized)?;
++    let [symbol_field, side_field, qty_field, price_field] = split_into_fields(normalized)?;
+     if trace {
+-        eprintln!("parse_message: split into {} fields", parts.len());
++        eprintln!("parse_message: split into {EXPECTED_FIELDS} fields");
+     }
+ 
+-    let symbol = parse_symbol(parts[0])?;
+-    let side = parse_side(parts[1])?;
+-    let qty = parse_qty(parts[2])?;
+-    let price = parse_price(parts[3])?;
++    let symbol = parse_symbol(symbol_field)?;
++    let side = parse_side(side_field)?;
++    let qty = parse_qty(qty_field)?;
++    let price = parse_price(price_field)?;
+ 
+     if trace {
+         eprintln!("parse_message: parsed symbol={symbol} side={side:?} qty={qty} price={price}");
+     }
+ 
+     Ok(Message {
+-        symbol: input_symbol_slice(input, symbol),
++        symbol,
+         side,
+         qty,
+         price,
+@@ -59,18 +70,20 @@
+         .fold(0u8, |acc, byte| acc.wrapping_add(*byte))
+         % 64
+         == 0
+-}
+-
+-fn normalize_input(input: &str) -> String {
+-    input.trim().to_string()
+ }
+ 
+-fn split_into_fields(input: &str) -> Result<Vec<&str>, ParseError> {
+-    let pieces: Vec<&str> = input.split('|').collect();
+-    if pieces.len() != 4 {
++fn split_into_fields(input: &str) -> Result<[&str; EXPECTED_FIELDS], ParseError> {
++    let mut parts = input.split('|');
++    let fields = [
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++        parts.next().ok_or(ParseError::InvalidFieldCount)?,
++    ];
++    if parts.next().is_some() {
+         return Err(ParseError::InvalidFieldCount);
+     }
+-    Ok(pieces)
++    Ok(fields)
+ }
+ 
+ fn parse_symbol(symbol: &str) -> Result<&str, ParseError> {
+@@ -82,10 +95,9 @@
+ }
+ 
+ fn parse_side(side: &str) -> Result<Side, ParseError> {
+-    let upper = side.to_ascii_uppercase();
+-    if upper == "BUY" {
++    if side.eq_ignore_ascii_case("BUY") {
+         Ok(Side::Buy)
+-    } else if upper == "SELL" {
++    } else if side.eq_ignore_ascii_case("SELL") {
+         Ok(Side::Sell)
+     } else {
+         Err(ParseError::InvalidSide)
+@@ -93,25 +105,16 @@
+ }
+ 
+ fn parse_qty(qty: &str) -> Result<u32, ParseError> {
+-    let normalized = qty.trim().to_string();
+-    normalized
++    qty.trim()
+         .parse::<u32>()
+         .map_err(|_| ParseError::InvalidQty)
+ }
+ 
+ fn parse_price(price: &str) -> Result<u64, ParseError> {
+-    let normalized = price.trim().to_string();
+-    normalized
++    price
++        .trim()
+         .parse::<u64>()
+         .map_err(|_| ParseError::InvalidPrice)
+-}
+-
+-fn input_symbol_slice<'a>(input: &'a str, symbol: &str) -> &'a str {
+-    if let Some(found) = input.find(symbol) {
+-        &input[found..found + symbol.len()]
+-    } else {
+-        ""
+-    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/report.rs b/src/report.rs
+index e3dfb81074399574d4f7ef08db6b2ddc5c09e190..0680eaa19a0bf82e5167ef5b8968ebfc64a836a2
+--- a/src/report.rs
++++ b/src/report.rs
+@@ -1,4 +1,4 @@
+-use crate::parser::{Message, ParseError, Side};
++use crate::parser::{Message, ParseError};
+ 
+ pub fn format_parse_result(input: &str, parsed: Result<Message<'_>, ParseError>) -> String {
+     match parsed {
+@@ -8,14 +8,12 @@
+ }
+ 
+ fn format_success(message: Message<'_>) -> String {
+-    let side = match message.side {
+-        Side::Buy => "buy",
+-        Side::Sell => "sell",
+-    };
+-
+     format!(
+         "accepted {side} order: symbol={}, qty={}, price={}",
+-        message.symbol, message.qty, message.price
++        message.symbol,
++        message.qty,
++        message.price,
++        side = message.side.as_lowercase()
+     )
+ }
+ 
+
+tokens used
+38,256
+Refactor completed with behavior-preserving cleanups focused on parsing and reporting.
+
+**What Changed**
+1. In [parser.rs](/Users/admin/project/agents_demo_backend/src/parser.rs), I simplified the parse flow to use borrowed slices end-to-end:
+- Replaced `String` normalization with `input.trim()` borrowing ([line 40](/Users/admin/project/agents_demo_backend/src/parser.rs:40)).
+- Replaced `Vec<&str>` splitting with a fixed `[&str; 4]` parser helper, making field-count validation explicit and local ([line 75](/Users/admin/project/agents_demo_backend/src/parser.rs:75)).
+- Removed symbol re-slicing logic (`input_symbol_slice`) and returned the parsed symbol directly ([line 58](/Users/admin/project/agents_demo_backend/src/parser.rs:58)).
+- Simplified numeric parsing to `trim().parse()` without intermediate allocations ([line 107](/Users/admin/project/agents_demo_backend/src/parser.rs:107), [line 113](/Users/admin/project/agents_demo_backend/src/parser.rs:113)).
+- Simplified side parsing with `eq_ignore_ascii_case` ([line 97](/Users/admin/project/agents_demo_backend/src/parser.rs:97)).
+- Added `EXPECTED_FIELDS` constant to remove magic numbers ([line 33](/Users/admin/project/agents_demo_backend/src/parser.rs:33)).
+
+2. In [parser.rs](/Users/admin/project/agents_demo_backend/src/parser.rs), I moved side display text behind a small helper:
+- Added `Side::as_lowercase()` for consistent formatting of side labels ([line 7](/Users/admin/project/agents_demo_backend/src/parser.rs:7)).
+
+3. In [report.rs](/Users/admin/project/agents_demo_backend/src/report.rs), I removed duplicate side-label match logic:
+- `format_success` now uses `message.side.as_lowercase()` ([line 10](/Users/admin/project/agents_demo_backend/src/report.rs:10)).
+
+**Why This Refactor**
+- Makes the parser easier to follow (linear, fixed-field pipeline).
+- Reduces unnecessary allocations and temporary objects.
+- Removes duplicated side-formatting logic and keeps it in one place.
+
+**Verification**
+- Ran `cargo fmt`
+- Ran `cargo test` (all tests passed: 8/8)
